@@ -88,19 +88,25 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      # 6. Setup Python
+      # 6. Setup Gradle (PENTING UNTUK GENERATE WRAPPER)
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: 8.2 # Sesuaikan dengan kebutuhan project
+
+      # 7. Setup Python
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      # 7. Install Pillow
+      # 8. Install Pillow
       - name: Install Pillow
         run: |
           python -m pip install --upgrade pip
           python -m pip install Pillow
 
-      # 8. Generate icons
+      # 9. Generate icons
       - name: Generate App Icons
         working-directory: ${{ steps.locate.outputs.project_dir }}
         run: |
@@ -111,7 +117,7 @@ jobs:
           fi
           python generate_icons.py
 
-      # 9. Validate Android files
+      # 10. Validate Android files
       - name: Verify Gradle Configuration
         env:
           ANDROID_DIR: ${{ steps.locate.outputs.gradle_dir }}
@@ -120,43 +126,42 @@ jobs:
           test -f "$ANDROID_DIR/settings.gradle" -o -f "$ANDROID_DIR/settings.gradle.kts"
           test -f "$ANDROID_DIR/build.gradle" -o -f "$ANDROID_DIR/build.gradle.kts"
           test -f "$ANDROID_DIR/app/build.gradle" -o -f "$ANDROID_DIR/app/build.gradle.kts"
-          test -f "$ANDROID_DIR/gradle/wrapper/gradle-wrapper.properties"
           echo "Gradle configuration verified."
 
-      # 10. Auto-Fix Gradle Wrapper (Jika Terhapus)
-      - name: Fix Gradle Wrapper
+      # 11. Force Re-Generate Gradle Wrapper
+      - name: Force Fresh Gradle Wrapper
         env:
           ANDROID_DIR: ${{ steps.locate.outputs.gradle_dir }}
         run: |
           set -e
           cd "$ANDROID_DIR"
           
-          if [ ! -f "gradle/wrapper/gradle-wrapper.jar" ]; then
-            echo "::warning::gradle-wrapper.jar not found. Generating new wrapper..."
-            
-            # Ambil versi gradle dari properties (contoh: gradle-8.0-bin.zip -> 8.0)
-            GRADLE_VERSION=$(grep distributionUrl gradle/wrapper/gradle-wrapper.properties | cut -d'-' -f2 | cut -d'-' -f1)
-            echo "Detected Gradle version: $GRADLE_VERSION"
-            
-            # Download file jar langsung dari repo Gradle resmi
-            curl -sSLo gradle/wrapper/gradle-wrapper.jar "https://raw.githubusercontent.com/gradle/gradle/v${GRADLE_VERSION}/gradle/wrapper/gradle-wrapper.jar"
-            
-            chmod +x gradlew
-          else
-            echo "gradle-wrapper.jar is present."
-          fi
+          echo "Deleting corrupted wrapper files..."
+          rm -rf gradle/wrapper
+          rm -f gradlew
+          rm -f gradlew.bat
+          
+          echo "Generating new wrapper..."
+          # Pastikan folder gradle ada
+          mkdir -p gradle/wrapper
+          gradle wrapper --gradle-version 8.2
+          
+          echo "Setting permissions..."
+          chmod +x gradlew
+          
+          echo "Verifying wrapper jar..."
+          ls -lh gradle/wrapper/
 
-      # 11. Build Release APK
+      # 12. Build Release APK
       - name: Build Release APK
         env:
           ANDROID_DIR: ${{ steps.locate.outputs.gradle_dir }}
         run: |
           set -e
-          chmod +x "$ANDROID_DIR/gradlew"
           cd "$ANDROID_DIR"
           ./gradlew --no-daemon clean assembleRelease
 
-      # 12. Verify APK
+      # 13. Verify APK
       - name: Verify APK Output
         env:
           ANDROID_DIR: ${{ steps.locate.outputs.gradle_dir }}
@@ -170,7 +175,7 @@ jobs:
           echo "APK generated: $APK"
           ls -lh "$APK"
 
-      # 13. Upload APK
+      # 14. Upload APK
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
@@ -179,7 +184,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      # 14. Summary
+      # 15. Summary
       - name: Build Summary
         if: always()
         run: |
