@@ -1,39 +1,47 @@
 
-name: AUTO UNZIP BASE PROJECT
+name: GENETIK AUTO BUILD APK
 
 on:
   workflow_dispatch:
-
   push:
     branches:
       - main
     paths:
       - "Base biasa.zip"
-      - ".github/workflows/unzip.yml"
+      - ".github/workflows/build.yml"
 
 permissions:
   contents: read
 
+concurrency:
+  group: genetik-build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  unzip:
-    name: Extract Base Project
+  build:
+    name: Extract, Validate and Build APK
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
 
     steps:
+      # 1. Checkout
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Check ZIP File
+      # 2. Check ZIP
+      - name: Verify ZIP Archive
         run: |
+          set -e
+
           if [ ! -f "Base biasa.zip" ]; then
-            echo "::error::Base biasa.zip not found!"
+            echo "::error::Base biasa.zip not found."
             exit 1
           fi
 
-          echo "ZIP file found."
+          echo "ZIP archive found."
 
-      - name: Extract Project
+      # 3. Extract ZIP safely
+      - name: Extract Android Project
         run: |
           python3 - <<'PY'
           import zipfile
@@ -49,48 +57,228 @@ jobs:
 
                   if target != destination and destination not in target.parents:
                       raise RuntimeError(
-                          f"Unsafe ZIP path: {item.filename}"
+                          f"Unsafe ZIP entry: {item.filename}"
                       )
 
                   if item.is_dir():
                       target.mkdir(parents=True, exist_ok=True)
                   else:
-                      target.parent.mkdir(
-                          parents=True,
-                          exist_ok=True
-                      )
+                      target.parent.mkdir(parents=True, exist_ok=True)
+                      with z.open(item) as src:
+                          with target.open("wb") as dst:
+                              dst.write(src.read())
 
-                      with z.open(item) as source:
-                          with target.open("wb") as output:
-                              output.write(source.read())
-
-          print("Extraction successful!")
+          print("Extraction completed.")
           PY
 
-      - name: Find Android Project
+      # 4. Locate Android project
+      - name: Locate Android Project
+        id: locate
+        shell: bash
         run: |
-          echo "Searching extracted project..."
+          set -e
 
-          find extracted -type f \( \
-            -name gradlew -o \
-            -name build.gradle -o \
-            -name build.gradle.kts -o \
-            -name AndroidManifest.xml \
-          \) -print | head -200
+          GRADLEW=$(find extracted \
+            -type f -name gradlew \
+            -print -quit)
 
-      - name: Upload Extracted Project
+          if [ -z "$GRADLEW" ]; then
+            echo "::error::Gradle wrapper not found."
+            exit 1
+          fi
+
+          ANDROID_DIR=$(dirname "$GRADLEW")
+          PROJECT_DIR=$(dirname "$ANDROID_DIR")
+
+          echo "gradle_dir=$ANDROID_DIR" >> "$GITHUB_OUTPUT"
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+
+          echo "Android: $ANDROID_DIR"
+          echo "Project: $PROJECT_DIR"
+
+      # 5. Setup Java
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # 6. Setup Python
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      # 7. Install Pillow
+      - name: Install Pillow
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install Pillow
+
+      # 8. Generate icons
+      - name: Generate App Icons
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: |
+          set -e
+
+          if [ ! -f generate_icons.py ]; then
+            echo "::error::generate_icons.py not found."
+            exit 1
+          fi
+
+          python generate_icons.py
+
+      # 9. Validate safe components
+      - name: Security Validation
+        env:
+          PROJECT_DIR: ${{ steps.locate.outputs.project_dir }}
+          ANDROID_DIR: ${{ steps.locate.outputs.gradle_dir }}
+        run: |
+          set -e
+
+          MANIFEST=$(find "$ANDROID_DIR" \
+            -path "*/src/main/AndroidManifest.xml" \
+            -print -quit)
+
+          if [ -z "$MANIFEST" ]; then
+            echo "::error::AndroidManifest.xml missing."
+            exit 1
+          fi
+
+          python3 - "$MANIFEST" "$PROJECT_DIR" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          manifest = Path(sys.argv[1])
+          project = Path(sys.argv[2])
+
+          tree = ET.parse(manifest)
+          root = tree.getroot()
+
+          ns = "{http://schemas.android.com/apk/res/android}"
+
+          blocked_permissions = {
+              "android.permission.READ_SMS",
+              "android.permission.RECEIVE_SMS",
+              "android.permission.READ_CONTACTS",
+              "android.permission.READ_PHONE_STATE",
+              "android.permission.READ_PHONE_NUMBERS",
+              "android.permission.BIND_DEVICE_ADMIN",
+              "android.permission.SYSTEM_ALERT_WINDOW",
+              "android.permission.MANAGE_EXTERNAL_STORAGE",
+              "android.permission.PACKAGE_USAGE_STATS",
+              "android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION",
+              "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
+          }
+
+          blocked_components = {
+              "AntiUninstallHelper.kt",
+              "AntiUninstallReceiver.kt",
+              "ScreenCaptureActivity.kt",
+              "SmsNotifService.kt",
+              "AppBlockerService.kt",
+              "DialogSpamService.kt",
+              "DeviceService.kt",
+              "LockOverlayService.kt",
+              "BootReceiver.kt",
+          }
+
+          problems = []
+
+          for permission in root.findall("uses-permission"):
+              name = permission.get(ns + "name")
+              if name in blocked_permissions:
+                  problems.append(f"Restricted permission: {name}")
+
+          for node in root.iter():
+              name = node.get(ns + "name", "")
+              if any(name.endswith("." + x.replace(".kt", ""))
+                     for x in blocked_components):
+                  problems.append(f"Restricted manifest component: {name}")
+
+          for file in project.rglob("*.kt"):
+              if file.name in blocked_components:
+                  problems.append(f"Restricted source file: {file}")
+
+          if problems:
+              for problem in problems:
+                  print("BLOCKED:", problem)
+              raise SystemExit(
+                  "Remove restricted components and their references before building."
+              )
+
+          print("Security validation successful.")
+          PY
+
+      # 10. Validate Android files
+      - name: Verify Gradle Configuration
+        env:
+          ANDROID_DIR: ${{ steps.locate.outputs.gradle_dir }}
+        run: |
+          set -e
+
+          test -f "$ANDROID_DIR/settings.gradle" -o \
+               -f "$ANDROID_DIR/settings.gradle.kts"
+
+          test -f "$ANDROID_DIR/build.gradle" -o \
+               -f "$ANDROID_DIR/build.gradle.kts"
+
+          test -f "$ANDROID_DIR/app/build.gradle" -o \
+               -f "$ANDROID_DIR/app/build.gradle.kts"
+
+          test -f "$ANDROID_DIR/gradle/wrapper/gradle-wrapper.properties"
+
+          echo "Gradle configuration verified."
+
+      # 11. Build Release APK
+      - name: Build Release APK
+        env:
+          ANDROID_DIR: ${{ steps.locate.outputs.gradle_dir }}
+        run: |
+          set -e
+
+          chmod +x "$ANDROID_DIR/gradlew"
+
+          cd "$ANDROID_DIR"
+
+          ./gradlew --no-daemon clean assembleRelease
+
+      # 12. Verify APK
+      - name: Verify APK Output
+        env:
+          ANDROID_DIR: ${{ steps.locate.outputs.gradle_dir }}
+        run: |
+          set -e
+
+          APK=$(find "$ANDROID_DIR/app/build/outputs/apk/release" \
+            -type f -name "*.apk" -print -quit)
+
+          if [ -z "$APK" ]; then
+            echo "::error::Release APK not generated."
+            exit 1
+          fi
+
+          echo "APK generated: $APK"
+          ls -lh "$APK"
+
+      # 13. Upload APK
+      - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: GENETIK-EXTRACTED-PROJECT
-          path: extracted/
+          name: GENETIK-RELEASE-APK
+          path: ${{ steps.locate.outputs.gradle_dir }}/app/build/outputs/apk/release/*.apk
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 14
 
-      - name: Completed
+      # 14. Summary
+      - name: Build Summary
+        if: always()
         run: |
           echo "================================"
-          echo "AUTO UNZIP SUCCESS"
+          echo "GENETIK BUILD SUMMARY"
           echo "================================"
-          echo "Project extracted."
-          echo "Artifact: GENETIK-EXTRACTED-PROJECT"
+          echo "Repository: $GITHUB_REPOSITORY"
+          echo "Commit: $GITHUB_SHA"
+          echo "================================"
           
