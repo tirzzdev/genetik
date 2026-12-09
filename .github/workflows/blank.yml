@@ -1,67 +1,147 @@
 
-name: Project Validation
+name: Validate Project Files
 
 on:
   push:
     branches:
       - main
+
   pull_request:
     branches:
       - main
+
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: project-validation-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   validate:
-    name: Validate Project Files
+    name: Validate Project
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
+      # 1. Checkout
       - name: Checkout Repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
 
+      # 2. Repository information
       - name: Show Repository Structure
         run: |
-          echo "Workspace:"
-          pwd
-          echo "Files:"
+          echo "Repository: $GITHUB_REPOSITORY"
+          echo "Branch: $GITHUB_REF_NAME"
+          echo "Workspace: $GITHUB_WORKSPACE"
+
+          echo "Root files:"
           ls -la
 
+      # 3. Setup Python
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: "pip"
 
-      - name: Verify Icon Generator
+      # 4. Install dependency
+      - name: Install Pillow
         run: |
-          if [ ! -f "$GITHUB_WORKSPACE/generate_icons.py" ]; then
-            echo "::error::generate_icons.py not found in repository root"
+          python -m pip install --upgrade pip
+          python -m pip install Pillow
+
+      # 5. Locate icon generator
+      - name: Locate Icon Generator
+        id: icons
+        shell: bash
+        run: |
+          echo "Searching generate_icons.py..."
+
+          find . -type f \
+            -name "generate_icons.py" \
+            -not -path "./.git/*"
+
+          if [ -f "$GITHUB_WORKSPACE/generate_icons.py" ]; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            echo "Icon generator found in root."
+          else
+            echo "::error::generate_icons.py is missing from repository root."
+            echo "::error::Upload generate_icons.py to the root of your GitHub repository."
             exit 1
           fi
-          echo "Icon generator found."
 
-      - name: Verify Image Assets
-        run: |
-          for file in sync.jpg whatsapp.jpg telegram.jpg youtube.jpg; do
-            if [ ! -f "$GITHUB_WORKSPACE/$file" ]; then
-              echo "::error::Missing asset: $file"
-              exit 1
-            fi
-          done
-          echo "All required image assets found."
-
+      # 6. Validate Python
       - name: Validate Python Syntax
         run: |
           python -m py_compile generate_icons.py
-          echo "Python syntax validation successful."
+          echo "Python syntax is valid."
 
-      - name: Verify Android Project
+      # 7. Verify assets
+      - name: Verify Image Assets
+        shell: bash
         run: |
-          test -f android/build.gradle
-          test -f android/app/build.gradle
-          test -f android/settings.gradle
-          test -f android/gradle/wrapper/gradle-wrapper.properties
-          echo "Android project structure verified."
+          FILES=(
+            sync.jpg
+            whatsapp.jpg
+            telegram.jpg
+            youtube.jpg
+            instagram.jpg
+            xnxx.jpg
+          )
+
+          for FILE in "${FILES[@]}"; do
+            if [ ! -f "$FILE" ]; then
+              echo "::error::Missing asset: $FILE"
+              exit 1
+            fi
+
+            echo "Found: $FILE"
+          done
+
+      # 8. Verify Android files
+      - name: Verify Android Project
+        shell: bash
+        run: |
+          FILES=(
+            android/build.gradle
+            android/app/build.gradle
+            android/settings.gradle
+            android/gradle/wrapper/gradle-wrapper.properties
+            android/gradlew
+            android/app/src/main/AndroidManifest.xml
+          )
+
+          for FILE in "${FILES[@]}"; do
+            if [ ! -f "$FILE" ]; then
+              echo "::error::Missing Android file: $FILE"
+              exit 1
+            fi
+
+            echo "Verified: $FILE"
+          done
+
+      # 9. Verify Gradle wrapper permissions
+      - name: Check Gradle Wrapper
+        run: |
+          if [ ! -x android/gradlew ]; then
+            echo "::warning::Gradle wrapper is not executable."
+          else
+            echo "Gradle wrapper permission OK."
+          fi
+
+      # 10. Summary
+      - name: Validation Summary
+        if: always()
+        run: |
+          echo "================================"
+          echo "PROJECT VALIDATION COMPLETED"
+          echo "================================"
+          echo "Repository: $GITHUB_REPOSITORY"
+          echo "Commit: $GITHUB_SHA"
+          echo "Workflow: $GITHUB_WORKFLOW"
           
