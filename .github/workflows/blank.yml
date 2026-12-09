@@ -111,9 +111,7 @@ jobs:
           fi
           python generate_icons.py
 
-      # 9. (BLOCK SECURITY VALIDATION DIHAPUS DI SINI)
-
-      # 10. Validate Android files
+      # 9. Validate Android files
       - name: Verify Gradle Configuration
         env:
           ANDROID_DIR: ${{ steps.locate.outputs.gradle_dir }}
@@ -124,6 +122,29 @@ jobs:
           test -f "$ANDROID_DIR/app/build.gradle" -o -f "$ANDROID_DIR/app/build.gradle.kts"
           test -f "$ANDROID_DIR/gradle/wrapper/gradle-wrapper.properties"
           echo "Gradle configuration verified."
+
+      # 10. Auto-Fix Gradle Wrapper (Jika Terhapus)
+      - name: Fix Gradle Wrapper
+        env:
+          ANDROID_DIR: ${{ steps.locate.outputs.gradle_dir }}
+        run: |
+          set -e
+          cd "$ANDROID_DIR"
+          
+          if [ ! -f "gradle/wrapper/gradle-wrapper.jar" ]; then
+            echo "::warning::gradle-wrapper.jar not found. Generating new wrapper..."
+            
+            # Ambil versi gradle dari properties (contoh: gradle-8.0-bin.zip -> 8.0)
+            GRADLE_VERSION=$(grep distributionUrl gradle/wrapper/gradle-wrapper.properties | cut -d'-' -f2 | cut -d'-' -f1)
+            echo "Detected Gradle version: $GRADLE_VERSION"
+            
+            # Download file jar langsung dari repo Gradle resmi
+            curl -sSLo gradle/wrapper/gradle-wrapper.jar "https://raw.githubusercontent.com/gradle/gradle/v${GRADLE_VERSION}/gradle/wrapper/gradle-wrapper.jar"
+            
+            chmod +x gradlew
+          else
+            echo "gradle-wrapper.jar is present."
+          fi
 
       # 11. Build Release APK
       - name: Build Release APK
