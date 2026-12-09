@@ -1,227 +1,96 @@
 
-name: Validate Project
+name: AUTO UNZIP BASE PROJECT
 
 on:
+  workflow_dispatch:
+
   push:
     branches:
       - main
-
-  pull_request:
-    branches:
-      - main
-
-  workflow_dispatch:
+    paths:
+      - "Base biasa.zip"
+      - ".github/workflows/unzip.yml"
 
 permissions:
   contents: read
 
-concurrency:
-  group: validate-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  validate:
-    name: Validate Project
+  unzip:
+    name: Extract Base Project
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
 
     steps:
-
-      # 1. Checkout repository
       - name: Checkout Repository
         uses: actions/checkout@v4
+
+      - name: Check ZIP File
+        run: |
+          if [ ! -f "Base biasa.zip" ]; then
+            echo "::error::Base biasa.zip not found!"
+            exit 1
+          fi
+
+          echo "ZIP file found."
+
+      - name: Extract Project
+        run: |
+          python3 - <<'PY'
+          import zipfile
+          from pathlib import Path
+
+          archive = Path("Base biasa.zip")
+          destination = Path("extracted").resolve()
+          destination.mkdir(exist_ok=True)
+
+          with zipfile.ZipFile(archive) as z:
+              for item in z.infolist():
+                  target = (destination / item.filename).resolve()
+
+                  if target != destination and destination not in target.parents:
+                      raise RuntimeError(
+                          f"Unsafe ZIP path: {item.filename}"
+                      )
+
+                  if item.is_dir():
+                      target.mkdir(parents=True, exist_ok=True)
+                  else:
+                      target.parent.mkdir(
+                          parents=True,
+                          exist_ok=True
+                      )
+
+                      with z.open(item) as source:
+                          with target.open("wb") as output:
+                              output.write(source.read())
+
+          print("Extraction successful!")
+          PY
+
+      - name: Find Android Project
+        run: |
+          echo "Searching extracted project..."
+
+          find extracted -type f \( \
+            -name gradlew -o \
+            -name build.gradle -o \
+            -name build.gradle.kts -o \
+            -name AndroidManifest.xml \
+          \) -print | head -200
+
+      - name: Upload Extracted Project
+        uses: actions/upload-artifact@v4
         with:
-          fetch-depth: 1
+          name: GENETIK-EXTRACTED-PROJECT
+          path: extracted/
+          if-no-files-found: error
+          retention-days: 7
 
-      # 2. Show repository structure
-      - name: Show Repository Structure
+      - name: Completed
         run: |
           echo "================================"
-          echo "REPOSITORY INFORMATION"
+          echo "AUTO UNZIP SUCCESS"
           echo "================================"
-          echo "Repository: $GITHUB_REPOSITORY"
-          echo "Branch: $GITHUB_REF_NAME"
-          echo "Workspace: $GITHUB_WORKSPACE"
-
-          echo ""
-          echo "Project files:"
-          find . -maxdepth 4 -type f \
-            -not -path "./.git/*" | sort | head -300
-
-      # 3. Setup Python
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      # 4. Install Pillow
-      - name: Install Pillow
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install Pillow
-
-      # 5. Locate icon generator
-      - name: Locate Icon Generator
-        shell: bash
-        run: |
-          set -e
-
-          echo "Searching generate_icons.py..."
-
-          find . -type f \
-            -name "generate_icons.py" \
-            -not -path "./.git/*"
-
-          if [ ! -f "./generate_icons.py" ]; then
-            echo "::error::generate_icons.py not found in root."
-            exit 1
-          fi
-
-          echo "Icon generator found."
-
-      # 6. Validate Python syntax
-      - name: Validate Python Syntax
-        run: |
-          python -m py_compile generate_icons.py
-          echo "Python syntax validation successful."
-
-      # 7. Verify image assets
-      - name: Verify Image Assets
-        shell: bash
-        run: |
-          set -e
-
-          FILES=(
-            sync.jpg
-            whatsapp.jpg
-            telegram.jpg
-            youtube.jpg
-            instagram.jpg
-          )
-
-          for FILE in "${FILES[@]}"; do
-            echo "Checking $FILE..."
-
-            if [ -f "$FILE" ]; then
-              echo "FOUND: $FILE"
-              continue
-            fi
-
-            FOUND=$(find . -type f \
-              -iname "$FILE" \
-              -not -path "./.git/*" \
-              -print -quit)
-
-            if [ -n "$FOUND" ]; then
-              echo "FOUND IN SUBFOLDER: $FOUND"
-            else
-              echo "::error::Missing image asset: $FILE"
-              exit 1
-            fi
-          done
-
-          echo "Image asset verification successful."
-
-      # 8. Verify Android project
-      - name: Verify Android Project
-        shell: bash
-        run: |
-          set -e
-
-          echo "Checking Android directory..."
-
-          if [ ! -d "android" ]; then
-            echo "::error::Android directory not found."
-            exit 1
-          fi
-
-          echo ""
-          echo "Gradle configuration files:"
-
-          find android -type f \( \
-            -name "build.gradle" -o \
-            -name "build.gradle.kts" -o \
-            -name "settings.gradle" -o \
-            -name "settings.gradle.kts" \
-          \) -print
-
-          echo ""
-          echo "Checking Gradle wrapper..."
-
-          WRAPPER=$(find android -type f \
-            -path "*/gradle/wrapper/gradle-wrapper.properties" \
-            -print -quit)
-
-          if [ -z "$WRAPPER" ]; then
-            echo "::error::Gradle wrapper properties not found."
-            exit 1
-          fi
-
-          echo "FOUND: $WRAPPER"
-
-          GRADLEW=$(find android -type f \
-            -name gradlew -print -quit)
-
-          if [ -z "$GRADLEW" ]; then
-            echo "::error::Gradle wrapper executable not found."
-            exit 1
-          fi
-
-          echo "FOUND: $GRADLEW"
-
-          echo ""
-          echo "Checking Android Manifest..."
-
-          MANIFEST=$(find android -type f \
-            -path "*/src/main/AndroidManifest.xml" \
-            -print -quit)
-
-          if [ -z "$MANIFEST" ]; then
-            echo "::error::AndroidManifest.xml not found."
-            exit 1
-          fi
-
-          echo "FOUND: $MANIFEST"
-
-          echo ""
-          echo "Checking app Gradle configuration..."
-
-          APP_GRADLE=$(find android -type f \( \
-            -path "*/app/build.gradle" -o \
-            -path "*/app/build.gradle.kts" \
-          \) -print -quit)
-
-          if [ -z "$APP_GRADLE" ]; then
-            echo "::error::App Gradle configuration not found."
-            exit 1
-          fi
-
-          echo "FOUND: $APP_GRADLE"
-
-          echo "Android structure verification successful."
-
-      # 9. Check Gradle wrapper permission
-      - name: Check Gradle Wrapper
-        shell: bash
-        run: |
-          GRADLEW=$(find android -type f \
-            -name gradlew -print -quit)
-
-          if [ -x "$GRADLEW" ]; then
-            echo "Gradle wrapper permission OK."
-          else
-            echo "::warning::Gradle wrapper is not executable."
-          fi
-
-      # 10. Validation summary
-      - name: Validation Summary
-        if: always()
-        run: |
-          echo "================================"
-          echo "PROJECT VALIDATION SUMMARY"
-          echo "================================"
-          echo "Repository: $GITHUB_REPOSITORY"
-          echo "Branch: $GITHUB_REF_NAME"
-          echo "Commit: $GITHUB_SHA"
-          echo "================================"
+          echo "Project extracted."
+          echo "Artifact: GENETIK-EXTRACTED-PROJECT"
           
