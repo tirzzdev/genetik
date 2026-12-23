@@ -1,196 +1,156 @@
 name: GENETIK AUTO BUILD APK
+run-name: "GENETIK ${{ inputs.jobId }}"
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - main
-    paths:
-      - "Base biasa.zip"
-      - ".github/workflows/build.yml"
+    inputs:
+      jobId:
+        description: Job ID dari bot
+        required: true
+        type: string
+      userId:
+        description: User ID
+        required: false
+        type: string
+      payload:
+        description: JSON dari bot
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: genetik-build-${{ github.ref }}
-  cancel-in-progress: true
+  group: genetik-build-${{ inputs.jobId }}
 
 jobs:
   build:
     name: Extract, Validate and Build APK
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
-      # 1. Checkout
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-
-      # 2. Check ZIP
-      - name: Verify ZIP Archive
+      - name: Read Payload
+        id: payload
+        env:
+          PAYLOAD: ${{ inputs.payload }}
         run: |
           set -e
-          if [ ! -f "Base biasa.zip" ]; then
-            echo "::error::Base biasa.zip not found."
+          MODE=$(jq -r '.mode // "zip"' <<<"$PAYLOAD")
+          if [ "$MODE" != "zip" ]; then
+            echo "::error::Workflow ini hanya untuk build dari ZIP (mode=$MODE)."
             exit 1
           fi
-          echo "ZIP archive found."
+          TYPE=$(jq -r '.buildType // "release"' <<<"$PAYLOAD")
+          [ "$TYPE" = "debug" ] || TYPE=release
+          TAG=$(jq -r '.tag' <<<"$PAYLOAD")
+          [[ "$TAG" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::Tag tidak valid"; exit 1; }
+          echo "type=$TYPE" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
-      # 3. Extract ZIP safely
-      - name: Extract Android Project
+      - name: Download Source ZIP
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.payload.outputs.tag }}
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "*.zip" --output source.zip
+
+      - name: Extract ZIP
         run: |
           python3 - <<'PY'
           import zipfile
           from pathlib import Path
-
-          archive = Path("Base biasa.zip")
-          destination = Path("extracted").resolve()
-          destination.mkdir(exist_ok=True)
-
-          with zipfile.ZipFile(archive) as z:
+          dest = Path("extracted").resolve()
+          dest.mkdir(exist_ok=True)
+          with zipfile.ZipFile("source.zip") as z:
               for item in z.infolist():
-                  target = (destination / item.filename).resolve()
-                  if target != destination and destination not in target.parents:
+                  target = (dest / item.filename).resolve()
+                  if target != dest and dest not in target.parents:
                       raise RuntimeError(f"Unsafe ZIP entry: {item.filename}")
-                  if item.is_dir():
-                      target.mkdir(parents=True, exist_ok=True)
-                  else:
-                      target.parent.mkdir(parents=True, exist_ok=True)
-                      with z.open(item) as src:
-                          with target.open("wb") as dst:
-                              dst.write(src.read())
-          print("Extraction completed.")
+                  z.extract(item, dest)
           PY
 
-      # 4. Locate Android project
-      - name: Locate Android Project
+      - name: Locate Project
         id: locate
-        shell: bash
         run: |
           set -e
-          GRADLEW=$(find extracted -type f -name gradlew -print -quit)
-          if [ -z "$GRADLEW" ]; then
-            echo "::error::Gradle wrapper not found."
-            exit 1
+          find_first() {
+            find extracted -type f \( "$@" \) -not -path '*/__MACOSX/*' -not -path '*/.*/*' -not -path '*/build/*' \
+              -printf '%d %p\n' | sort -n | head -n1 | cut -d' ' -f2-
+          }
+          PUB=$(find_first -name pubspec.yaml)
+          if [ -n "$PUB" ]; then
+            echo "kind=flutter" >> "$GITHUB_OUTPUT"
+            echo "dir=$(dirname "$PUB")" >> "$GITHUB_OUTPUT"
+          else
+            SET=$(find_first -name settings.gradle -o -name settings.gradle.kts)
+            [ -n "$SET" ] || { echo "::error::pubspec.yaml / settings.gradle tidak ditemukan."; exit 1; }
+            echo "kind=android" >> "$GITHUB_OUTPUT"
+            echo "dir=$(dirname "$SET")" >> "$GITHUB_OUTPUT"
           fi
-          ANDROID_DIR=$(dirname "$GRADLEW")
-          PROJECT_DIR=$(dirname "$ANDROID_DIR")
-          echo "gradle_dir=$ANDROID_DIR" >> "$GITHUB_OUTPUT"
-          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
-          echo "Android: $ANDROID_DIR"
-          echo "Project: $PROJECT_DIR"
 
-      # 5. Setup Java
       - name: Setup JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
-      # 6. Setup Gradle (PENTING UNTUK GENERATE WRAPPER)
+      - name: Setup Flutter
+        if: steps.locate.outputs.kind == 'flutter'
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v3
+        if: steps.locate.outputs.kind == 'android'
+        uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: 8.2 # Sesuaikan dengan kebutuhan project
+          gradle-version: "8.2"
 
-      # 7. Setup Python
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      # 8. Install Pillow
-      - name: Install Pillow
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install Pillow
-
-      # 9. Generate icons
-      - name: Generate App Icons
-        working-directory: ${{ steps.locate.outputs.project_dir }}
+      - name: Generate App Icons (opsional)
+        working-directory: ${{ steps.locate.outputs.dir }}
         run: |
           set -e
-          if [ ! -f generate_icons.py ]; then
-            echo "::error::generate_icons.py not found."
-            exit 1
+          G=generate_icons.py
+          [ -f "$G" ] || G=../generate_icons.py
+          if [ -f "$G" ]; then
+            python3 -m pip install Pillow
+            python3 "$G"
+          else
+            echo "generate_icons.py tidak ada, dilewati."
           fi
-          python generate_icons.py
 
-      # 10. Validate Android files
-      - name: Verify Gradle Configuration
+      - name: Build Flutter APK
+        if: steps.locate.outputs.kind == 'flutter'
+        working-directory: ${{ steps.locate.outputs.dir }}
         env:
-          ANDROID_DIR: ${{ steps.locate.outputs.gradle_dir }}
+          TYPE: ${{ steps.payload.outputs.type }}
         run: |
           set -e
-          test -f "$ANDROID_DIR/settings.gradle" -o -f "$ANDROID_DIR/settings.gradle.kts"
-          test -f "$ANDROID_DIR/build.gradle" -o -f "$ANDROID_DIR/build.gradle.kts"
-          test -f "$ANDROID_DIR/app/build.gradle" -o -f "$ANDROID_DIR/app/build.gradle.kts"
-          echo "Gradle configuration verified."
+          rm -f android/local.properties android/gradlew android/gradle/wrapper/gradle-wrapper.jar
+          [ -d android ] || flutter create --platforms=android .
+          flutter pub get
+          flutter build apk --$TYPE
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cp build/app/outputs/flutter-apk/*.apk "$GITHUB_WORKSPACE/out/"
 
-      # 11. Force Re-Generate Gradle Wrapper
-      - name: Force Fresh Gradle Wrapper
+      - name: Build Android APK
+        if: steps.locate.outputs.kind == 'android'
+        working-directory: ${{ steps.locate.outputs.dir }}
         env:
-          ANDROID_DIR: ${{ steps.locate.outputs.gradle_dir }}
+          TYPE: ${{ steps.payload.outputs.type }}
         run: |
           set -e
-          cd "$ANDROID_DIR"
-          
-          echo "Deleting corrupted wrapper files..."
-          rm -rf gradle/wrapper
-          rm -f gradlew
-          rm -f gradlew.bat
-          
-          echo "Generating new wrapper..."
-          # Pastikan folder gradle ada
-          mkdir -p gradle/wrapper
-          gradle wrapper --gradle-version 8.2
-          
-          echo "Setting permissions..."
-          chmod +x gradlew
-          
-          echo "Verifying wrapper jar..."
-          ls -lh gradle/wrapper/
+          gradle --no-daemon assemble${TYPE^}
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          find . -path "*/build/outputs/apk/*" -name "*.apk" -exec cp {} "$GITHUB_WORKSPACE/out/" \;
 
-      # 12. Build Release APK
-      - name: Build Release APK
-        env:
-          ANDROID_DIR: ${{ steps.locate.outputs.gradle_dir }}
-        run: |
-          set -e
-          cd "$ANDROID_DIR"
-          ./gradlew --no-daemon clean assembleRelease
-
-      # 13. Verify APK
-      - name: Verify APK Output
-        env:
-          ANDROID_DIR: ${{ steps.locate.outputs.gradle_dir }}
-        run: |
-          set -e
-          APK=$(find "$ANDROID_DIR/app/build/outputs/apk/release" -type f -name "*.apk" -print -quit)
-          if [ -z "$APK" ]; then
-            echo "::error::Release APK not generated."
-            exit 1
-          fi
-          echo "APK generated: $APK"
-          ls -lh "$APK"
-
-      # 14. Upload APK
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: GENETIK-RELEASE-APK
-          path: ${{ steps.locate.outputs.gradle_dir }}/app/build/outputs/apk/release/*.apk
+          name: apk-${{ inputs.jobId }}
+          path: out/*.apk
           if-no-files-found: error
           retention-days: 14
-
-      # 15. Summary
-      - name: Build Summary
-        if: always()
-        run: |
-          echo "================================"
-          echo "GENETIK BUILD SUMMARY"
-          echo "================================"
-          echo "Repository: $GITHUB_REPOSITORY"
-          echo "Commit: $GITHUB_SHA"
-          echo "================================"
+          
