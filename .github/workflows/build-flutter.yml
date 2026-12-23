@@ -116,7 +116,7 @@ jobs:
           [ -f "$G" ] || G=../generate_icons.py
           if [ -f "$G" ]; then
             python3 -m pip install Pillow
-            python3 "$G"
+            (cd "$(dirname "$G")" && python3 generate_icons.py)
           else
             echo "generate_icons.py tidak ada, dilewati."
           fi
